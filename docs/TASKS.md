@@ -1,7 +1,6 @@
 # TASKS · Codex 开发任务清单(M0)
 
-> 说明:按 T0 → T9 顺序执行;每个任务先自测再进入下一个;所有代码/文档在 `idea-scout/` 内,
-> **不要修改 `gatecrawler/` 仓库**。任务全部完成后,按第 10 节模板汇报。
+> 按 T0 → T9 顺序执行，每项自测通过后再开始下一项。完成后按第 10 节模板汇报。
 
 ## 0. 前置阅读(必读)
 
@@ -62,9 +61,9 @@
 **要求**(按 01 文档 2.1~2.2):
 - 四类关键词库 + `COMMENT_PAIN_WORDS`;
 - `build_daily_plan(budget, platforms, history, today)`:
-  - 类别轮换、7 天内词频 ≤2、平台配比(dy 40% / xhs 60%);
+  - 类别轮换、7 天内词频 ≤2，启用的平台均分总预算。默认抖音、微博、知乎、百度贴吧各 4 条；
   - `history` 来自 `runs.stats` 或 kv(实现选择,需可测试);
-- `plan_params(platform)` 返回 count/max_comments(dy count=30;xhs count=20);
+- `plan_params(platform)` 返回 count 和 max_comments。抖音 30 条，微博、知乎和贴吧各 15 条，小红书显式启用时为 20 条。
 - 单测:预算/配比/轮换/词频边界。
 
 **验收**:`pytest tests/test_keywords.py` 全绿。
@@ -87,8 +86,8 @@
 
 **要求**(按 02 文档 4~6):
 - `classify_item`:渲染提示词 → LLM → pydantic 校验 → 返回 dict;`is_major_app_complaint` 保留;
-- `normalize_tags`:批量 LLM(每日一次),写 `tag_map`;失败则跳过(用原始标签);
-- `assign_clusters`:cluster_key 规则(≥2 个规范化标签;排序拼接),upsert clusters 并更新统计;
+- `normalize_tags`：每轮增量处理未缓存的标签，分批写入 `tag_map`，失败时暂用原始标签；
+- `assign_clusters`：用至少 2 个共享有效标签找候选，再验证目标人群、诉求及簇内核心标签，重算活跃簇与机会身份。
 - `score_cluster` + `compute_total_score`(权重默认 0.25/0.20/0.20/0.15/0.15/0.05,可配置);
 - 单测:mock LLM,验证 key 规则、总分计算、drop 规则。
 
@@ -136,7 +135,7 @@
 
 **要求**:
 1. 用户配置真实 `.env`(DeepSeek key / Telegram token / chat_id);
-2. 启动 GateCrawler(真实模式)+ 爬虫 Chrome(登录 dy、xhs);
+2. 启动真实模式的 GateCrawler，并在爬虫 Chrome 登录 `PLATFORMS` 中启用的平台；
 3. 跑 `python -m ideascout run`(或先 `--limit 2` 小跑);
 4. 按 06 文档第 5 节验收清单逐项检查;
 5. 汇报结果与偏差(若文档与实现不一致,更新文档)。
@@ -157,7 +156,6 @@
 
 ## 11. 全局约束(重要)
 
-- **不要改 gatecrawler 仓库**;
 - **不要实现 M1/M2 功能**(5 平台全量、趋势追踪、反馈校准、置顶面板)——M0 只做文档定义的范围;
 - 依赖最小化:httpx / pydantic / pydantic-settings(测试可加 pytest);
 - 同步实现,不用 asyncio 框架;

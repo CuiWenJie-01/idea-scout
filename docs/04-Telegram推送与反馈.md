@@ -68,6 +68,7 @@ def build_keyboard(cluster_id: int) -> dict: ...
 - 发送失败:重试 3 次(间隔 2/4/8s),仍失败记录 `runs.stats` 并继续;
 - 消息长度:单条 ≤4096 字符(卡片本身很短,无需拆分);
 - **幂等**:推送前检查 `digests.digest_sent(run_id)`,推送后写入 message_ids。
+- **跨日报去重**。先用长期机会身份与已确认发送的卡比较，再按分数取 Top N。补证据、重评分或换标题时延续该身份。拆分后目标人群或诉求冲突的新机会可单独进入日报。旧记录缺少身份时，使用簇号、主要证据和文本相似度补充判断。每张卡收到 Telegram 发送确认后立即记入历史。
 
 ## 3. 反馈接收(bot 长轮询)
 
@@ -95,7 +96,7 @@ def build_keyboard(cluster_id: int) -> dict: ...
 
 | 场景 | 消息 | 触发 |
 |---|---|---|
-| need_login | `⚠️ 平台 xhs 登录态失效:请在爬虫 Chrome 重新登录,然后回复我 /resume(或运行 python -m ideascout run --retry)` | 采集时检测到 |
+| need_login | `⚠️ 平台 xhs 登录态失效，请在爬虫 Chrome 重新登录后运行 ideascout run` | 采集时检测到 |
 | 熔断 429 | `⏸ 平台 dy 风控熔断中,恢复时间 <iso>,本轮跳过` | 提交 429 |
 | run 失败 | `❌ 本轮运行失败:<error 摘要>` | run 异常退出 |
 

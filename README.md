@@ -1,12 +1,12 @@
 # idea-scout
 
-> 每日产品机会雷达:通过 GateCrawler 爬虫 API 采集小红书/微博/知乎/贴吧/抖音中与软件产品相关的吐槽与空白信号,
+> 每日产品机会雷达通过 GateCrawler API 采集抖音、微博、知乎和百度贴吧中与软件产品相关的吐槽与空白信号，
 > 用 DeepSeek 提炼、聚类并按商业化潜力评分,产出可独立开发的产品机会卡片,推送到 Telegram。
 
 ## 项目状态
 
-- 📝 文档设计完成,M0 待开发(由 Codex 实施)
-- 🔗 数据源:[GateCrawler](../gatecrawler) 统一爬虫 API(五平台 search)
+- 📝 M0 已实现，真实服务验收见下方
+- 🔗 数据源为 [GateCrawler](../gatecrawler) 统一爬虫 API。默认每天 16 条查询，抖音、微博、知乎和百度贴吧各 4 条。
 - 🤖 分析:DeepSeek API(deepseek-chat)
 - 📬 推送:Telegram Bot(日报 + inline 键盘反馈)
 
@@ -32,18 +32,51 @@
 | [docs/04-Telegram推送与反馈.md](docs/04-Telegram推送与反馈.md) | Bot 配置、日报卡片、inline 键盘、长轮询反馈 |
 | [docs/05-调度与部署.md](docs/05-调度与部署.md) | 本机部署、launchd 定时、前置条件、日志 |
 | [docs/06-工程规范与验收.md](docs/06-工程规范与验收.md) | 目录结构、模块接口、编码规范、测试、M0 验收 |
-| [docs/TASKS.md](docs/TASKS.md) | **Codex 开发任务清单**(T1~T9,含验收) |
+| [docs/TASKS.md](docs/TASKS.md) | **开发任务清单**（T0～T9，含验收） |
 
-## 快速开始(开发完成后)
+## 快速开始
+
+在项目根目录安装依赖并试跑。离线演示使用合成数据和临时数据库，输出日报 HTML。
 
 ```bash
 uv sync
-cp .env.example .env   # 填入 DEEPSEEK_API_KEY / TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID
-uv run python -m ideascout run        # 跑一轮:采集 → 分析 → 推送
-uv run python -m ideascout bot        # 启动反馈接收(长轮询)
+uv run python -m ideascout plan
+uv run python -m ideascout run --fixture --limit 2
 ```
 
-## 仓库结构(目标形态)
+联调时，在爬虫 Chrome 登录 `PLATFORMS` 启用的平台，再按 GateCrawler README 启动真实模式的网关。复制 `.env.example` 为 `.env` 并填写 `DEEPSEEK_API_KEY`、`TELEGRAM_BOT_TOKEN` 和 `TELEGRAM_CHAT_ID`。Telegram 需要代理时填写 `TELEGRAM_PROXY`。 [GateCrawler README](../gatecrawler/README.md)
+
+```bash
+uv run python -m ideascout health
+uv run python -m ideascout run --dry-run --limit 2
+uv run python -m ideascout run
+uv run python -m ideascout bot
+```
+
+`--limit` 取计划前 N 条，默认计划先跑抖音。配置 DeepSeek key 后，`--dry-run` 会实际采集、分析、入库和备份，日报只输出到控制台。未配置 key 时，`--dry-run` 自动使用离线演示。正式运行会更新 SQLite、执行保留期清理，并在数据库目录下的 `backup/` 保留最近 3 份按日备份。可随时运行 `uv run python -m ideascout cleanup` 清理并执行 VACUUM。
+
+`DAILY_QUERY_BUDGET` 控制每日查询计划的总量，启用的平台均分配额，余数按天轮转。`MAX_LLM_CALLS_PER_DAY` 默认每天 500 次，分类、标签归一、评分和重试共同使用这一配额。
+
+Telegram 日报在排名前会与已发送的机会卡比对，筛掉重复需求，再选取分数最高的新卡。
+
+`uv run python -m ideascout score-existing` 使用数据库里现有的聚类重新选取待评分簇，按每日预算请求 DeepSeek，并将结果写入 SQLite。命令在控制台报告结果，适合重聚类后的验收。
+
+在另一终端运行 `bot`，点击收到的卡片按钮，检查按钮是否移除以及 SQLite 的 `feedback` 表是否新增记录。真实验收还包括每日 16 条查询和连续三天的信号量、卡片量及运行时长。 [M0 验收清单](docs/06-工程规范与验收.md#5-m0-验收清单definition-of-done)
+
+### macOS 定时运行
+
+两个示例分别用于每天 09:00 的日报和常驻反馈 bot。配置并完成联调后，将模板复制到 `~/Library/LaunchAgents`，校对工作目录和 `uv` 路径，再加载。 [部署步骤](docs/05-调度与部署.md#4-定时launchd每天-0900)
+
+```bash
+mkdir -p logs ~/Library/LaunchAgents
+cp scripts/com.ideascout.daily.plist.example ~/Library/LaunchAgents/com.ideascout.daily.plist
+cp scripts/com.ideascout.bot.plist.example ~/Library/LaunchAgents/com.ideascout.bot.plist
+plutil -lint ~/Library/LaunchAgents/com.ideascout.daily.plist ~/Library/LaunchAgents/com.ideascout.bot.plist
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.ideascout.daily.plist
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.ideascout.bot.plist
+```
+
+## 仓库结构
 
 ```
 idea-scout/
