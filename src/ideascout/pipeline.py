@@ -16,12 +16,15 @@ from .analyze.classify import classify_item, prefilter
 from .analyze.cluster import (
     cluster_metrics,
     cluster_signals,
-    cluster_topic,
+    needs_needing_score,
     normalize_tags,
-    rebuild_clusters,
+    rebuild_needs,
 )
-from .analyze.score import configured_weights, score_cluster, score_input_hash
+from .analyze.score import configured_weights, score_input_hash, score_need
 from .config import PROJECT_ROOT, Settings
+from .digest.dedupe import classify_publish
+from .digest.select import select_digest
+from .evidence import PostEvidenceIndex, distinct_core_signals
 from .gatecrawler import (
     GateCrawlerClient,
     GateCrawlerError,
@@ -30,8 +33,12 @@ from .gatecrawler import (
 )
 from .keywords import PLATFORM_COUNTS, Query, build_daily_plan, plan_params
 from .llm import DeepSeekClient, LLMBudgetError, LLMError, load_prompt
-from .telegram.dedupe import CardIdentity
-from .telegram.format import build_keyboard, render_card, render_summary
+from .telegram.format import (
+    build_keyboard,
+    render_card,
+    render_progress,
+    render_summary,
+)
 from .telegram.notifier import TelegramError, TelegramNotifier
 
 LOG = logging.getLogger(__name__)
@@ -236,7 +243,11 @@ def _classify_items(
     ).isoformat()
     midnight = _local_start(today)
     comment_count = store.comment_attempts_since(conn, midnight)
-    reserve = min(settings.digest_top_n + 1, settings.max_llm_calls_per_day // 3)
+    classification_limit = None
+    max_calls = settings.llm_daily_limit
+    if max_calls is not None:
+        reserve = min(settings.digest_top_n + 1, max_calls // 3)
+        classification_limit = max_calls - reserve
     for item in store.items_to_classify(conn, since):
         if not prefilter(item):
             continue
@@ -250,7 +261,7 @@ def _classify_items(
             )
         ):
             continue
-        if llm.calls_today >= settings.max_llm_calls_per_day - reserve:
+        if classification_limit is not None and llm.calls_today >= classification_limit:
             stats["classification_budget_reached"] = True
             break
         if is_comment and not already_counted:
@@ -290,44 +301,87 @@ def _analyze(
         for tag in row["tags"]
         if tag.strip()
     )
-    remaining = max(0, settings.max_llm_calls_per_day - llm.calls_today)
-    score_reserve = min(settings.digest_top_n, max(0, remaining - 1))
-    normalize_tags(llm, conn, tags, max_batches=remaining - score_reserve)
-    rebuild_clusters(conn)
-    _score_candidates(conn, llm, stats, weights)
+    max_batches = None
+    max_calls = settings.llm_daily_limit
+    if max_calls is not None:
+        remaining = max(0, max_calls - llm.calls_today)
+        score_reserve = min(settings.digest_top_n, max(0, remaining - 1))
+        max_batches = remaining - score_reserve
+    normalize_tags(llm, conn, tags, max_batches=max_batches)
+    stats.update(rebuild_needs(conn))
+    _score_candidates(conn, llm, settings, stats, weights)
+
+
+def _need_payload(row: dict) -> dict:
+    return {
+        "need_id": int(row["id"]),
+        "cluster_id": int(row["cluster_id"]),
+        "primary_domain": row.get("primary_domain") or "other",
+        "secondary_domains": row.get("secondary_domains") or [],
+        "algorithm_subtype": row.get("algorithm_subtype") or "",
+        "ai_form": row.get("ai_form") or "",
+        "theme": row.get("theme") or "other",
+        "audience": row.get("audience") or "",
+        "job": row.get("job") or "",
+        "scenario": row.get("scenario") or "",
+        "need_statement": row.get("need_statement") or "",
+        "core_signal_count": int(row.get("c_core") or 0),
+        "context_signal_count": int(row.get("c_context") or 0),
+        "first_seen": row.get("c_first_seen"),
+        "last_seen": row.get("c_last_seen"),
+        "platforms": [],
+    }
+
+
+def _core_signals(conn: sqlite3.Connection, need_id: int) -> list[dict]:
+    rows = store.need_evidence(conn, need_id)
+    return distinct_core_signals(row for row in rows if row.get("role") == "core")
+
+
+def _context_signals(conn: sqlite3.Connection, need_id: int) -> list[dict]:
+    rows = store.need_evidence(conn, need_id)
+    return [row for row in rows if row.get("role") == "context"]
 
 
 def _score_candidates(
     conn: sqlite3.Connection,
     llm: DeepSeekClient,
+    settings: Settings,
     stats: dict,
     weights: dict[str, float],
 ) -> list[dict]:
     stats.update(cluster_metrics(conn))
-    candidates = store.clusters_needing_score(conn)
+    candidates = needs_needing_score(conn, settings.min_core_signals_to_score)
     stats["score_candidates"] = len(candidates)
     LOG.info(
-        "聚类完成，单例簇 %s，待评分簇 %s", stats["singleton_clusters"], len(candidates)
+        "需求聚类完成，活跃 need %s，待评分 %s",
+        stats.get("needs_active", 0),
+        len(candidates),
     )
-    mapping = store.tag_mappings(conn)
     scored = []
-    for cluster in candidates:
-        signals = cluster_signals(conn, cluster["id"])
-        cluster["topic"] = cluster_topic(signals, mapping)
-        score_hash = score_input_hash(cluster, signals, weights)
-        prior = store.opportunity_by_cluster(conn, cluster["id"])
+    for row in candidates:
+        need = _need_payload(row)
+        core = _core_signals(conn, need["need_id"])
+        if len(core) < settings.min_core_signals_to_score:
+            continue
+        need["context_signal_ids"] = [
+            signal["id"] for signal in _context_signals(conn, need["need_id"])
+        ]
+        need["platforms"] = sorted({signal["platform"] for signal in core})
+        score_hash = score_input_hash(need, core, weights)
+        prior = store.opportunity_by_need(conn, need["need_id"])
         if prior and prior["score_hash"] == score_hash:
             store.update_cluster_meta(
-                conn, cluster["id"], updated_at=prior["created_at"]
+                conn, need["cluster_id"], updated_at=prior["created_at"]
             )
             continue
         try:
-            card = score_cluster(llm, cluster, signals, weights)
+            card = score_need(llm, need, core, weights)
         except LLMBudgetError as exc:
             _issue(stats, "score", str(exc))
             break
         except LLMError as exc:
-            _issue(stats, "score", f"聚类 {cluster['id']}: {exc}")
+            _issue(stats, "score", f"需求 {need['need_id']}: {exc}")
             continue
         conn.execute("BEGIN")
         with conn:
@@ -336,7 +390,7 @@ def _score_candidates(
             )
             status = "dropped" if card["verdict"] == "drop" else card["verdict"]
             store.update_cluster_meta(
-                conn, cluster["id"], status=status, title=card["title"]
+                conn, need["cluster_id"], status=status, title=card["title"]
             )
         stats["scored"] += 1
         scored.append(card)
@@ -358,7 +412,8 @@ def score_existing(settings: Settings) -> dict:
                 settings.deepseek_api_key,
                 settings.deepseek_base_url,
                 settings.deepseek_model,
-                settings.max_llm_calls_per_day,
+                settings.llm_daily_limit,
+                thinking=settings.deepseek_thinking,
             )
         ) as llm,
     ):
@@ -377,12 +432,19 @@ def score_existing(settings: Settings) -> dict:
         }
         try:
             _track_usage(conn, llm, today, stats)
-            scored = _score_candidates(conn, llm, stats, weights)
+            scored = _score_candidates(conn, llm, settings, stats, weights)
             stats["cards"] = sum(card["verdict"] != "drop" for card in scored)
             stats["opportunities"] = [
                 {
                     key: card[key]
-                    for key in ("title", "total_score", "verdict", "signal_count")
+                    for key in (
+                        "title",
+                        "total_score",
+                        "verdict",
+                        "signal_count",
+                        "primary_domain",
+                        "theme",
+                    )
                 }
                 for card in sorted(
                     scored, key=lambda card: card["total_score"], reverse=True
@@ -402,52 +464,178 @@ def score_existing(settings: Settings) -> dict:
         return stats
 
 
+def rebuild_needs_command(settings: Settings, dry_run: bool = False) -> dict:
+    """只重算 needs/clusters，不采集、不评分、不推送。"""
+    path = database_path(settings)
+    if dry_run:
+        import shutil
+        import tempfile
+
+        with tempfile.TemporaryDirectory(prefix="ideascout-rebuild-") as directory:
+            copy_path = str(Path(directory) / "preview.db")
+            shutil.copy2(path, copy_path)
+            with closing(store.init_db(copy_path)) as conn:
+                return {"dry_run": True, **rebuild_needs(conn)}
+    with database_run_lock(path), closing(store.init_db(path)) as conn:
+        backup_name = f"{date.today():%Y%m%d}-{datetime.now():%H%M%S}"
+        store.backup_db(conn, Path(path), backup_name)
+        stats = rebuild_needs(conn)
+        stats["backup"] = f"ideascout-{backup_name}.db"
+        return stats
+
+
+def digest_preview(settings: Settings) -> dict:
+    """用当前库离线预览日报，不发送、不写推送账本。"""
+    path = database_path(settings)
+    with closing(store.init_db(path)) as conn:
+        stats = {"run_id": None, "errors": []}
+        cards, progress = _daily_cards(conn, settings, date.today(), stats=stats)
+        return {
+            "cards": [
+                {
+                    "id": card.get("id"),
+                    "title": card.get("title"),
+                    "score": card.get("total_score"),
+                    "primary_domain": card.get("primary_domain"),
+                    "algorithm_subtype": card.get("algorithm_subtype"),
+                    "ai_form": card.get("ai_form"),
+                    "theme": card.get("theme"),
+                    "core_signal_count": card.get("core_signal_count"),
+                    "context_signal_count": card.get("context_signal_count"),
+                    "new_count": card.get("new_count"),
+                    "new_ratio": card.get("new_ratio"),
+                    "kind": card.get("kind"),
+                }
+                for card in cards
+            ],
+            "progress": [
+                {
+                    "need_id": item.get("need_id"),
+                    "title": item.get("title"),
+                    "kind": item.get("kind"),
+                    "new_count": item.get("new_count"),
+                    "summary": item.get("summary"),
+                }
+                for item in progress
+            ],
+            "stats": stats,
+        }
+
+
+def _candidate_from_card(
+    conn: sqlite3.Connection,
+    card: dict,
+    published_cards: list[dict],
+    published_updates: list[dict],
+    published_evidence: set[int],
+    settings: Settings,
+    *,
+    published_posts: PostEvidenceIndex | None = None,
+) -> dict:
+    need_id = card.get("need_id")
+    if need_id:
+        core = _core_signals(conn, int(need_id))
+        context = _context_signals(conn, int(need_id))
+    else:
+        core = distinct_core_signals(cluster_signals(conn, card["cluster_id"]))
+        context = []
+    core_ids = [int(signal["id"]) for signal in core]
+    candidate = {
+        **card,
+        "need_id": need_id,
+        "core_signal_ids": core_ids,
+        "core_signal_count": len(core),
+        "context_signal_count": len(context),
+        "core_signals": core,
+        "context_signals": context,
+    }
+    if published_posts is None:
+        published_posts = store.published_post_index(conn)
+    previously_published = published_evidence | {
+        signal["id"] for signal in core if published_posts.matches(signal)
+    }
+    decision = classify_publish(
+        candidate, published_cards, published_updates, previously_published, settings
+    )
+    candidate.update(decision)
+    return candidate
+
+
 def _daily_cards(
     conn: sqlite3.Connection,
     settings: Settings,
     today: date,
     *,
     stats: dict | None = None,
-) -> list[dict]:
+) -> tuple[list[dict], list[dict]]:
     if not settings.digest_top_n:
-        return []
+        return [], []
     run_id = stats.get("run_id") if stats is not None else None
-    history = [
-        CardIdentity.from_card(card, card["signal_ids"])
-        for card in store.published_cards(conn, exclude_run_id=run_id)
-    ]
-    cards = []
-    selected = []
+    published_cards = store.published_cards(conn, exclude_run_id=run_id)
+    published_updates = store.published_updates(conn, exclude_run_id=run_id)
+    published_evidence = store.published_evidence_ids(conn)
+    published_posts = store.published_post_index(conn)
+    candidates = []
     history_duplicates = 0
-    digest_duplicates = 0
     for card in store.digest_cards(conn, _local_start(today), -1):
-        signals = cluster_signals(conn, card["cluster_id"])
-        identity = CardIdentity.from_card(
+        candidate = _candidate_from_card(
+            conn,
             card,
-            [signal["id"] for signal in signals],
-            store.active_opportunity_identities(conn, card["cluster_id"]),
+            published_cards,
+            published_updates,
+            published_evidence,
+            settings,
+            published_posts=published_posts,
         )
-        if any(identity.matches(old) for old in history):
-            history_duplicates += 1
+        if candidate["kind"] == "internal":
+            if candidate.get("best_old_card"):
+                history_duplicates += 1
             continue
-        if any(identity.matches(old) for old in selected):
-            digest_duplicates += 1
-            continue
-        card["platform_counts"] = Counter(signal["platform"] for signal in signals)
-        signals.sort(
-            key=lambda row: (row["source_kind"] == "comment", -row["severity"])
-        )
+        candidates.append(candidate)
+
+    selected = select_digest(candidates, settings)
+    cards = []
+    for card in selected["cards"]:
+        core = card.get("core_signals") or []
+        core.sort(key=lambda row: (row["source_kind"] == "comment", -row["severity"]))
+        card["platform_counts"] = Counter(signal["platform"] for signal in core)
         card["evidence_urls"] = list(
             dict.fromkeys(
-                url for signal in signals if (url := store.evidence_url(conn, signal))
+                url for signal in core if (url := store.evidence_url(conn, signal))
             )
         )
         cards.append(card)
-        selected.append(identity)
+
+    progress = []
+    for item in selected["progress"]:
+        core = item.get("core_signals") or []
+        progress.append(
+            {
+                "need_id": item.get("need_id"),
+                "kind": item.get("kind") or "progress",
+                "title": item.get("title") or "",
+                "old_score": (item.get("best_old_card") or {}).get("total_score"),
+                "score": item.get("total_score"),
+                "new_count": item.get("new_count") or 0,
+                "summary": item.get("reason") or "",
+                "evidence_ids": [signal["id"] for signal in core],
+                "new_evidence_ids": item.get("new_signal_ids") or [],
+            }
+        )
+
     if stats is not None:
         stats["history_duplicates_filtered"] = history_duplicates
-        stats["digest_duplicates_filtered"] = digest_duplicates
-    return cards[: settings.digest_top_n]
+        stats["digest_duplicates_filtered"] = selected["stats"][
+            "digest_duplicates_filtered"
+        ]
+        stats["recycled_evidence_cards"] = sum(
+            1 for card in cards if not card.get("new_count")
+        )
+        stats["category_counts"] = selected["stats"]["category_counts"]
+        stats["theme_counts"] = selected["stats"]["theme_counts"]
+        stats["progress_items"] = len(progress)
+        stats["cards"] = len(cards)
+    return cards, progress
 
 
 def _deliver(
@@ -455,22 +643,32 @@ def _deliver(
     notifier: TelegramNotifier | None,
     stats: dict,
     cards: list[dict],
+    progress: list[dict] | None = None,
 ) -> None:
+    progress = progress or []
     run_id = stats["run_id"]
     if notifier is not None and store.digest_sent(conn, run_id):
         return
-    messages = [(None, render_summary(stats, cards), None)]
+    messages = [(None, render_summary(stats, cards, progress), None, "summary")]
     messages.extend(
-        (card["id"], render_card(card, rank), build_keyboard(card["cluster_id"]))
+        (
+            card["id"],
+            render_card(card, rank),
+            build_keyboard(card["cluster_id"]),
+            "card",
+        )
         for rank, card in enumerate(cards, 1)
     )
+    if progress:
+        messages.append(("progress", render_progress(progress), None, "progress"))
     if notifier is None:
-        print("\n\n".join(text for _, text, _ in messages))
+        print("\n\n".join(text for _, text, _, _ in messages))
         return
     key = f"digest_progress:{run_id}"
     delivered = json.loads(store.get_kv(conn, key, "{}"))
-    for card_id, text, keyboard in messages:
-        message_key = str(card_id)
+    update_ids: list[int] = []
+    for message_key, text, keyboard, kind in messages:
+        message_key = str(message_key)
         if message_key in delivered:
             continue
         try:
@@ -481,8 +679,39 @@ def _deliver(
             conn.execute("BEGIN")
             with conn:
                 store.set_kv(conn, key, json.dumps(delivered))
-                if card_id is not None:
-                    store.record_published_card(conn, run_id, card_id)
+                if kind == "card":
+                    card = next(
+                        (item for item in cards if str(item["id"]) == message_key),
+                        None,
+                    )
+                    if card is not None:
+                        store.record_published_card(
+                            conn,
+                            run_id,
+                            card["id"],
+                            kind=card.get("kind") or "new",
+                            core_signals=card.get("core_signals"),
+                            parent_card_id=(
+                                card["best_old_card"].get("card_id")
+                                if card.get("best_old_card")
+                                else None
+                            ),
+                        )
+                elif kind == "progress":
+                    for item in progress:
+                        update_ids.append(
+                            store.record_published_update(
+                                conn,
+                                run_id,
+                                item.get("need_id"),
+                                item.get("kind") or "progress",
+                                item.get("title") or "",
+                                item.get("summary") or "",
+                                item.get("evidence_ids") or [],
+                                item.get("new_evidence_ids") or [],
+                                item.get("score"),
+                            )
+                        )
     stats["messages_sent"] = len(delivered)
     if len(delivered) == len(messages):
         conn.execute("BEGIN")
@@ -490,8 +719,13 @@ def _deliver(
             store.record_digest(
                 conn,
                 run_id,
-                [delivered[str(card_id)] for card_id, _, _ in messages],
-                [card_id for card_id, _, _ in messages if card_id is not None],
+                [delivered[str(key_)] for key_, _, _, _ in messages],
+                [
+                    card["id"]
+                    for card in cards
+                    if str(card["id"]) in delivered
+                ],
+                update_ids,
             )
             conn.execute("DELETE FROM kv WHERE key = ?", (key,))
 
@@ -605,8 +839,9 @@ def _run_pipeline(
                 settings.deepseek_api_key if transport is None else "",
                 settings.deepseek_base_url,
                 settings.deepseek_model,
-                settings.max_llm_calls_per_day,
+                settings.llm_daily_limit,
                 transport=transport,
+                thinking=settings.deepseek_thinking,
             )
             clients.callback(llm.close)
             _ensure_gate_health(crawler)
@@ -624,9 +859,10 @@ def _run_pipeline(
             _track_usage(conn, llm, today, stats)
             _collect(conn, crawler, notifier, plan, stats)
             _analyze(conn, llm, settings, today, stats, weights)
-            cards = _daily_cards(conn, settings, today, stats=stats)
+            cards, progress = _daily_cards(conn, settings, today, stats=stats)
             stats["cards"] = len(cards)
-            _deliver(conn, notifier, stats, cards)
+            stats["progress_items"] = len(progress)
+            _deliver(conn, notifier, stats, cards, progress)
         except KeyboardInterrupt:
             stats["status"] = "failed"
             _issue(stats, "run", "运行已中断")

@@ -134,11 +134,13 @@ def test_restore_daily_usage_and_no_retry_for_bad_credentials(mock_client):
 def test_prompt_files_match_document_byte_for_byte():
     source = (PROJECT_ROOT / "docs/02-AI分析层.md").read_bytes()
     bodies = re.findall(rb"```markdown\n(.*?)```", source, re.DOTALL)
-    for name, body in zip(
-        ("01-classify", "02-normalize-tags", "03-score"), bodies, strict=True
-    ):
-        assert (
-            load_prompt(name).encode() == "<!-- v1 · 2026-12-06 -->\n".encode() + body
-        )
+    names = ("01-classify", "02-normalize-tags", "03-score")
+    assert len(bodies) == len(names)
+    for name, body in zip(names, bodies, strict=True):
+        prompt = load_prompt(name).encode()
+        body = re.sub(rb"^<!--[^\n]*-->\n", b"", body, count=1)
+        prompt_body = prompt.split(b"\n", 1)[1]
+        assert prompt_body == body
+        assert prompt.startswith(b"<!-- v")
     with pytest.raises(FileNotFoundError):
         load_prompt("missing")

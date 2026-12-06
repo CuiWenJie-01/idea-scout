@@ -31,10 +31,11 @@ class DeepSeekClient:
         api_key: str,
         base_url: str,
         model: str,
-        max_calls_per_day: int = DEFAULT_LLM_CALLS_PER_DAY,
+        max_calls_per_day: int | None = DEFAULT_LLM_CALLS_PER_DAY,
         timeout: float = 60.0,
         *,
         transport: httpx.BaseTransport | None = None,
+        thinking: bool | None = None,
     ):
         if not api_key.strip() and transport is None:
             raise LLMError("请配置 DEEPSEEK_API_KEY")
@@ -46,6 +47,7 @@ class DeepSeekClient:
             transport=transport,
         )
         self._model = model
+        self._thinking = thinking
         self._max_calls = max_calls_per_day
         self._day = date.today()
         self._calls = 0
@@ -100,7 +102,8 @@ class DeepSeekClient:
     ) -> dict:
         for delay in (*RETRY_DELAYS, None):
             if body is not None:
-                if self.calls_today >= self._max_calls:
+                calls_today = self.calls_today
+                if self._max_calls is not None and calls_today >= self._max_calls:
                     raise LLMBudgetError("DeepSeek 已达到每日调用上限")
                 self._calls += 1
                 self._save_usage()
@@ -147,17 +150,20 @@ class DeepSeekClient:
         return result
 
     def chat_json(self, prompt: str, max_tokens: int = 1200) -> dict:
+        body = {
+            "model": self._model,
+            "messages": [{"role": "user", "content": prompt}],
+            "response_format": {"type": "json_object"},
+            "temperature": 0.2,
+            "max_tokens": max_tokens,
+        }
+        if self._thinking is not None:
+            body["thinking"] = {"type": "enabled" if self._thinking else "disabled"}
         return self._request(
             "POST",
             "/chat/completions",
             decode=self._decode_chat,
-            body={
-                "model": self._model,
-                "messages": [{"role": "user", "content": prompt}],
-                "response_format": {"type": "json_object"},
-                "temperature": 0.2,
-                "max_tokens": max_tokens,
-            },
+            body=body,
         )
 
 

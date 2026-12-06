@@ -16,7 +16,7 @@ def conn(tmp_path):
 def test_init_idempotent_and_fingerprints(conn, tmp_path):
     assert (
         conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0]
-        == "3"
+        == "5"
     )
     item = {
         "platform": "dy",
@@ -35,8 +35,44 @@ def test_init_idempotent_and_fingerprints(conn, tmp_path):
         rows = store.raw_items_since(reopened, "2000")
     assert [row["title"] for row in rows] == ["记账软件体验"] * 2
     assert rows[0]["fingerprint"] == sha256(b"dy:123").hexdigest()
+    assert rows[0]["fingerprint"] != rows[1]["fingerprint"]
+    assert rows[0]["post_text_fingerprint"] == rows[1]["post_text_fingerprint"]
+    assert rows[0]["post_text_fingerprint"] == sha256("记账软件体验".encode()).hexdigest()
     assert rows[0]["author_name"] == "测试"
     assert rows[0]["metrics"] == {"likes": 7}
+
+
+def test_v5_backfills_retained_posts_without_changing_publication_ledger(tmp_path, monkeypatch):
+    path = str(tmp_path / "schema-v4.db")
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_migrate_v5", lambda _: None)
+        with closing(store.init_db(path)) as legacy:
+            legacy.executemany(
+                """
+                INSERT INTO raw_items(fingerprint,platform,platform_item_id,item_type,
+                                      title,content,fetched_at)
+                VALUES (?, 'dy', ?, ?, ?, ?, '2026-11-30')
+                """,
+                [
+                    ("legacy-post", "1", "post", "Cafe\u0301", "  每月对账\t很慢 "),
+                    ("legacy-comment", "2", "comment", "Cafe\u0301", "  每月对账\t很慢 "),
+                    ("legacy-cleared", "3", "post", "", ""),
+                ],
+            )
+            published = {store.upsert_signal(legacy, raw_id, {}) for raw_id in (1, 2, 3)}
+            legacy.executemany(
+                "INSERT INTO published_evidence(signal_id,first_sent_at) VALUES (?, '2026-11-30')",
+                [(signal_id,) for signal_id in published],
+            )
+    with closing(store.init_db(path)) as migrated:
+        rows = store.raw_items_since(migrated, "2026")
+        expected = sha256("Café 每月对账 很慢".encode()).hexdigest()
+        assert [row["post_text_fingerprint"] for row in rows] == [expected, "", ""]
+        assert store.published_evidence_ids(migrated) == published
+        assert store.published_post_fingerprints(migrated) == {expected}
+        store.strip_old_raw_texts(migrated, "2026-12-01")
+    with closing(store.init_db(path)) as reopened:
+        assert store.published_post_fingerprints(reopened) == {expected}
 
 
 def test_signals_clusters_and_opportunity_history(conn):
@@ -145,6 +181,7 @@ def test_cleanup_retains_fingerprint_and_runs_vacuum_periodically(conn, tmp_path
         {},
         {},
     )
+    assert row["post_text_fingerprint"] == sha256("原文 内容".encode()).hexdigest()
     assert store.insert_raw_item(conn, item) is None
     assert store.signals_without_cluster(conn)[0]["raw_item_id"] == raw_id
     assert store.cleanup(conn)["vacuumed"] is False

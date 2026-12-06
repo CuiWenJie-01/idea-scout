@@ -52,24 +52,26 @@ def _handle(request: httpx.Request) -> httpx.Response:
     if host == "deepseek.invalid" and path == "/chat/completions":
         body = json.loads(request.content)
         prompt = body["messages"][0]["content"]
-        if body["max_tokens"] == 800:
+        if body["max_tokens"] == 1000:
             evidence = next(
                 line[3:] for line in prompt.splitlines() if line.startswith("正文:")
             )
             result = {"relevant": "手动对账" in evidence or "逐笔对" in evidence}
             if result["relevant"]:
-                tags = ["记账", "多账户"]
-                if "逐笔对" in evidence:
-                    tags.append("流水同步")
-                if "自动导入" in evidence:
-                    tags.append("自动导入")
                 result.update(
-                    categories=["pain_point"],
+                    opportunity_type="pain_point",
+                    primary_domain="other",
+                    theme="productivity",
+                    categories=["pain_point", "other"],
                     problem="多账户流水需手工对账",
-                    severity=4,
                     target_user="多账户记账用户",
-                    tags=tags,
+                    job="自动汇总多账户流水",
+                    scenario="月底逐笔核对多张银行卡流水",
+                    need_statement="多账户记账用户需要自动汇总流水，减少月底手工对账",
+                    severity=4,
+                    tags=["记账", "多账户"],
                     pain_evidence=evidence,
+                    category_reason="核心是记账工作流，不是算法或 AI",
                 )
         elif body["max_tokens"] == 1200:
             result = {
@@ -77,7 +79,7 @@ def _handle(request: httpx.Request) -> httpx.Response:
                     tag: tag for tag in ("记账", "多账户", "流水同步", "自动导入")
                 },
             }
-        elif body["max_tokens"] == 1500:
+        elif body["max_tokens"] == 1800:
             result = {
                 "title": "多账户记账同步",
                 "one_liner": "自动汇总多账户流水，减少月底手工对账。",
@@ -85,6 +87,7 @@ def _handle(request: httpx.Request) -> httpx.Response:
                 "monetization_hypothesis": "高级同步功能按月订阅。",
                 "why_now": "多账户用户在不同场景反复手工对账。",
                 "risks": ["银行流水导入兼容性"],
+                "solution_form": "tool",
                 "demand_strength": 4,
                 "pain_severity": 4,
                 "solo_feasibility": 5,

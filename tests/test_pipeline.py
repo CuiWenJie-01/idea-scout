@@ -1,6 +1,7 @@
 import json
 from collections import Counter
 from contextlib import closing
+from datetime import date
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -8,7 +9,7 @@ import httpx
 import pytest
 
 from ideascout import gatecrawler, pipeline, store
-from ideascout.analyze.cluster import rebuild_clusters
+from ideascout.analyze.cluster import rebuild_needs
 from ideascout.config import Settings
 from ideascout.fixture_run import _handle
 from ideascout.telegram.notifier import TelegramError
@@ -43,11 +44,30 @@ def dry_run(settings, limit=None, handler=_handle):
     )
 
 
+@pytest.mark.parametrize(("thinking", "mode"), [(True, "enabled"), (False, "disabled")])
+def test_run_sends_flash_thinking_mode(settings, thinking, mode):
+    requests = []
+
+    def handle(request):
+        if request.url.path == "/chat/completions":
+            requests.append(json.loads(request.content))
+        return _handle(request)
+
+    settings = settings.model_copy(update={"deepseek_thinking": thinking})
+    stats = dry_run(settings, 1, handle)
+
+    assert stats["status"] == "success"
+    assert {body["max_tokens"] for body in requests} == {1000, 1200, 1800}
+    for body in requests:
+        assert body["model"] == "deepseek-flash"
+        assert body["thinking"] == {"type": mode}
+
+
 def test_complete_dry_run_cleanup_backup_and_database(settings, capsys):
     backups = Path(settings.db_path).parent / "backup"
     backups.mkdir()
-    for date in ("10000101", "10000102", "10000103"):
-        (backups / f"ideascout-{date}.db").touch()
+    for backup_date in ("10000101", "10000102", "10000103"):
+        (backups / f"ideascout-{backup_date}.db").touch()
     stats = dry_run(settings, 2)
     out = capsys.readouterr().out
     assert stats["status"] == "success", stats
@@ -55,12 +75,12 @@ def test_complete_dry_run_cleanup_backup_and_database(settings, capsys):
     assert stats["items_new"] == stats["items_dup"] == 5
     assert stats["signals"] == 3
     assert stats["cards"] == 1
-    assert stats["score_candidates"] == 1 and stats["singleton_clusters"] == 0
+    assert stats["score_candidates"] == 1 and stats["singleton_needs"] == 0
     assert stats["llm_calls"] == 6 and stats["total_tokens"] == 600
     assert stats["prompt_versions"] == {
-        "classify": "v1",
+        "classify": "v3",
         "normalize": "v1",
-        "score": "v1",
+        "score": "v2",
     }
     assert stats["cleanup"]["vacuumed"] and stats["db_size_mb"] > 0
     assert "多账户记账同步" in out and "80 分" in out
@@ -115,7 +135,28 @@ def test_full_plan_combines_signals_across_platforms(settings, capsys):
     assert len(stats["queries"]) == 10
     assert stats["items_new"] == 10 and stats["items_dup"] == 40
     assert stats["signals"] == 6 and stats["cards"] == 1
-    assert "dy 3 · xhs 3" in capsys.readouterr().out
+    assert "核心证据:4 条 · dy 3 · xhs 1" in capsys.readouterr().out
+
+
+def test_failed_zhihu_job_does_not_report_empty_success_or_stop_other_platforms(settings):
+    def handler(request):
+        if request.url.path == "/api/v1/jobs/zhihu":
+            return httpx.Response(
+                200, json={"status": "failed", "error": "知乎搜索失败（上游错误码 40353）"}
+            )
+        return _handle(request)
+
+    settings = settings.model_copy(
+        update={"platforms": "dy,wb,zhihu,tieba", "daily_query_budget": 16}
+    )
+    stats = dry_run(settings, handler=handler)
+    assert stats["status"] == "partial"
+    zhihu = [query for query in stats["queries"] if query["platform"] == "zhihu"]
+    assert [query["status"] for query in zhihu] == ["failed"] * 4
+    assert all("40353" in query["error"] and query["items_new"] == 0 for query in zhihu)
+    assert all(
+        query["status"] == "success" for query in stats["queries"] if query["platform"] != "zhihu"
+    )
 
 
 def test_four_platforms_send_expected_queries_and_isolate_weibo_login(settings, capsys):
@@ -162,7 +203,7 @@ def test_four_platforms_send_expected_queries_and_isolate_weibo_login(settings, 
     )
     assert all(body["params"]["max_comments"] == 10 for body in sent)
     assert stats["signals"] == 9 and stats["cards"] == 1
-    assert "dy 3 · tieba 3 · zhihu 3" in capsys.readouterr().out
+    assert "核心证据:5 条 · dy 3 · tieba 1 · zhihu 1" in capsys.readouterr().out
 
 
 def test_run_rejects_unsupported_platform_before_network_access(settings):
@@ -184,6 +225,36 @@ def test_comment_cap_is_persisted_between_runs(settings):
         assert store.comment_attempts_since(conn, "0000") == 1
 
 
+def test_development_mode_runs_past_daily_llm_limit_and_keeps_usage(settings):
+    settings = settings.model_copy(update={"max_llm_calls_per_day": 500})
+    usage_key = f"llm_usage:{date.today()}"
+    with closing(store.init_db(settings.db_path)) as conn:
+        store.set_kv(conn, usage_key, "[500, 1000]")
+
+    development = settings.model_copy(update={"dev_unlimited_llm_calls": True})
+    stats = dry_run(development, 1)
+    assert stats["status"] == "success"
+    assert stats["classified"] == 4 and stats["scored"] == 1
+    assert stats["llm_calls"] == 6 and stats["total_tokens"] == 600
+    with closing(store.init_db(settings.db_path)) as conn:
+        assert json.loads(store.get_kv(conn, usage_key)) == [506, 1600]
+        store.insert_raw_item(
+            conn,
+            {
+                "platform": "dy",
+                "item_type": "post",
+                "id": "unclassified",
+                "content": "多张银行卡手动对账太难用了，希望记账工具能自动同步。",
+            },
+        )
+
+    stats = dry_run(settings, 0)
+    assert stats["classification_budget_reached"]
+    assert stats["llm_calls"] == 0
+    with closing(store.init_db(settings.db_path)) as conn:
+        assert json.loads(store.get_kv(conn, usage_key)) == [506, 1600]
+
+
 def test_incremental_normalization_on_second_run_same_day(settings):
     requests = []
 
@@ -196,7 +267,7 @@ def test_incremental_normalization_on_second_run_same_day(settings):
         message = completion["choices"][0]["message"]
         result = json.loads(message["content"])
         prompt = body["messages"][0]["content"]
-        if body["max_tokens"] == 800 and "xhs 平台" in prompt and result["relevant"]:
+        if body["max_tokens"] == 1000 and "xhs 平台" in prompt and result["relevant"]:
             result["tags"] = ["记账", "账户同步", "只读导入"]
         elif body["max_tokens"] == 1200:
             requests.append(prompt)
@@ -215,7 +286,7 @@ def test_incremental_normalization_on_second_run_same_day(settings):
     assert {row["tag"] for row in added} == {"账户同步", "只读导入"}
     assert "多账户" in requests[1].split("待规范化的标签：", 1)[0]
     with closing(store.init_db(settings.db_path)) as conn:
-        assert conn.execute("SELECT signal_count FROM clusters").fetchone()[0] == 6
+        assert conn.execute("SELECT core_signal_count FROM clusters").fetchone()[0] == 4
 
 
 def test_score_existing_only_requests_pending_scores(settings, monkeypatch):
@@ -233,7 +304,7 @@ def test_score_existing_only_requests_pending_scores(settings, monkeypatch):
                     "problem": "手动对账",
                 },
             )
-        rebuild_clusters(conn)
+        rebuild_needs(conn)
     requests = []
     deepseek = pipeline.DeepSeekClient
 
@@ -241,20 +312,22 @@ def test_score_existing_only_requests_pending_scores(settings, monkeypatch):
         assert request.url.path == "/chat/completions"
         body = json.loads(request.content)
         requests.append(body["max_tokens"])
-        assert "主题:多账户、记账" in body["messages"][0]["content"]
+        assert body["thinking"] == {"type": "disabled"}
+        assert "核心证据" in body["messages"][0]["content"]
         return _handle(request)
 
     monkeypatch.setattr(
         pipeline,
         "DeepSeekClient",
-        lambda *args: deepseek(
+        lambda *args, **kwargs: deepseek(
             *args,
             transport=httpx.MockTransport(handle),
+            **kwargs,
         ),
     )
     first = pipeline.score_existing(settings)
     second = pipeline.score_existing(settings)
-    assert requests == [1500]
+    assert requests == [1800]
     assert first["score_candidates"] == first["scored"] == first["cards"] == 1
     assert first["opportunities"][0]["verdict"] == "watch"
     assert second["score_candidates"] == 0

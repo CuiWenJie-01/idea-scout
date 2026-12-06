@@ -1,4 +1,4 @@
-# TASKS · Codex 开发任务清单(M0)
+# TASKS · 开发任务清单(M0 + v2 重构)
 
 > 按 T0 → T9 顺序执行，每项自测通过后再开始下一项。完成后按第 10 节模板汇报。
 
@@ -141,6 +141,76 @@
 5. 汇报结果与偏差(若文档与实现不一致,更新文档)。
 
 **验收**:06 文档第 5 节全部勾选。
+
+---
+
+## v2 重构任务(替代 v1 的“四类+卡片级判重”)
+
+> 背景：v1 把机会类型和技术领域混在 `categories`，用信号锚点做机会身份，用卡片 ID/标题做跨期判重；
+> 结果是一张旧卡拆成多张 2 条证据的小卡，100% 旧证据也能进日报，且 AI 类占满。
+> v2 的目标：**需求层身份 + 证据血统 + 类别组合**。先改文档，再按文档实现。
+
+### T10 · 分类体系 v2
+
+**文件**：`src/ideascout/analyze/taxonomy.py`、`classify.py`、`prompts/01-classify.md`、`tests/test_analyze.py`
+
+**要求**：
+- 新增 `opportunity_type / secondary_types / primary_domain / secondary_domains / algorithm_subtype / ai_form / theme / job / need_statement / category_reason`；
+- 领域定义按“核心壁垒”，不是“提到什么技术”；Agent 归 AI，LLM 算法可主领域 algorithm、副标签 ai；
+- 非法字段降级并记录，不得让单条校验失败中断整轮；
+- 提示词逐字来自 02 文档 v2。
+
+**验收**：`pytest tests/test_analyze.py` 全绿；fixture 分类能覆盖 algorithm/ai/other 三类。
+
+### T11 · 需求聚类与稳定身份
+
+**文件**：`src/ideascout/analyze/cluster.py`、`src/ideascout/store.py`、`tests/test_need_identity.py`
+
+**要求**：
+- 标签重叠只做召回，合并必须满足领域/主题/人群/任务/场景兼容；
+- 最佳优先合并，禁止按信号顺序贪心决定簇边界；
+- `needs` 稳定身份：证据血统优先，画像匹配兜底；拆分/合并写 `need_lineage`；
+- 核心/背景证据分开；只有 core ≥2 才评分；
+- `rebuild-needs` 可单独运行，重建前备份、事务内更新。
+
+**验收**：同一份数据重跑两次，need 数量和 ID 稳定；拆簇后旧 need 仍可追溯；核心/背景计数正确。
+
+### T12 · 评分 v2
+
+**文件**：`src/ideascout/analyze/score.py`、`prompts/03-score.md`、`tests/test_analyze.py`
+
+**要求**：
+- 输入 need 画像 + 核心证据；背景证据只显示数量，不参与评分；
+- 输出 `solution_form`、六维分、总分、verdict；标题描述需求，不写空话；
+- `score_hash` 包含 need 画像、核心证据 ID、权重、提示词版本；
+- 核心证据 <2 不评分；<3 时 verdict 至多 watch。
+
+**验收**：mock LLM 跑通评分；背景证据变化不改变评分；核心证据变化触发重评。
+
+### T13 · 跨期判重 + 组合选卡
+
+**文件**：`src/ideascout/digest/{dedupe,select}.py`、`src/ideascout/pipeline.py`、`tests/test_telegram_dedupe.py`、`tests/test_digest_select.py`
+
+**要求**：
+- 用 `published_evidence` 算新证据；同需求×新信息四象限；
+- 同 need 0 新证据不出卡；≥2 条或 ≥50% 新证据只出进展；
+- 不同 need 且 ≥2 条新证据才进新卡；
+- 类别配额 2/2/4，类别不足重分配；主题 ≤2；算法子类 ≤1；Agent ≤1；总数 ≤8；
+- 少于 8 张不补旧卡；所有卡必须能解释“新在哪”。
+
+**验收**：当前库重放 `digest-preview`，5 张 100% 旧证据的卡被拦下；类别分布接近 2/2/4；同主题 ≤2。
+
+### T14 · 迁移、格式与验收
+
+**文件**：`src/ideascout/store.py`、`telegram/format.py`、`config.py`、`.env.example`、`README.md`、`tests/*`
+
+**要求**：
+- schema v4 迁移/回填；旧 `published_cards` 证据写入 `published_evidence`；
+- 汇总消息展示类别分布；卡片展示类别/子类/状态/核心证据数；进展短消息；
+- CLI 增加 `rebuild-needs`、`digest-preview`；
+- 更新 README、.env.example、launchd 配置说明。
+
+**验收**：`pytest -q` 全绿；`ruff check` 无告警；`digest-preview` 输出符合 06 文档第 5 节新增验收项。
 
 ---
 

@@ -12,8 +12,8 @@ def test_budget_ratio_order_and_parameters():
     assert len(plan) == 10
     assert len({query.keyword for query in plan}) == 10
     assert [query.platform for query in plan] == ["dy"] * 5 + ["xhs"] * 5
-    assert [query.category for query in plan[:4]] == list(KEYWORD_LIBRARY)
-    assert sorted(Counter(query.category for query in plan).values()) == [2, 2, 3, 3]
+    assert [query.category for query in plan[:4]] == list(KEYWORD_LIBRARY)[:4]
+    assert sorted(Counter(query.category for query in plan).values()) == [2, 2, 2, 2, 2]
     assert plan_params("dy") == {"count": 30, "max_comments": 10}
     assert plan_params("xhs") == {"count": 20, "max_comments": 10}
 
@@ -28,9 +28,12 @@ def test_four_default_platforms_share_sixteen_queries():
         platform for platform in platforms for _ in range(4)
     ]
     for platform in platforms:
-        assert [query.category for query in plan if query.platform == platform] == list(
-            KEYWORD_LIBRARY
-        )
+        categories = [
+            query.category for query in plan if query.platform == platform
+        ]
+        assert len(categories) == 4
+        assert len(set(categories)) == 4
+    assert {query.category for query in plan} == set(KEYWORD_LIBRARY)
     for platform in ("wb", "zhihu", "tieba"):
         assert plan_params(platform) == {"count": 15, "max_comments": 10}
 

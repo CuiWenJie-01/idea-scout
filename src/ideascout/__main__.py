@@ -19,6 +19,8 @@ from .pipeline import (
     daily_plan,
     database_path,
     database_run_lock,
+    digest_preview,
+    rebuild_needs_command,
     run_pipeline,
     score_existing,
 )
@@ -39,7 +41,10 @@ def main() -> int:
     commands.add_parser("bot", help="接收 Telegram 按钮反馈")
     commands.add_parser("health", help="检查三个服务的连通性")
     commands.add_parser("cleanup", help="清理旧数据并压实数据库")
-    commands.add_parser("score-existing", help="对已有的待评分聚类执行 DeepSeek 评分")
+    commands.add_parser("score-existing", help="对已有的待评分 need 执行 DeepSeek 评分")
+    rebuild = commands.add_parser("rebuild-needs", help="重算 needs/clusters（不采集、不评分）")
+    rebuild.add_argument("--dry-run", action="store_true", help="在副本上试算，不写正式库")
+    commands.add_parser("digest-preview", help="用当前库离线预览日报（不发送）")
     args = parser.parse_args()
     if args.command == "run" and args.limit is not None and args.limit < 0:
         parser.error("--limit 须为非负整数")
@@ -61,6 +66,14 @@ def main() -> int:
             stats = score_existing(settings)
             print(json.dumps(stats, ensure_ascii=False, indent=2))
             return int(stats["status"] != "success")
+        if args.command == "rebuild-needs":
+            stats = rebuild_needs_command(settings, dry_run=args.dry_run)
+            print(json.dumps(stats, ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "digest-preview":
+            stats = digest_preview(settings)
+            print(json.dumps(stats, ensure_ascii=False, indent=2))
+            return 0
 
         path = database_path(settings)
         if args.command == "cleanup":

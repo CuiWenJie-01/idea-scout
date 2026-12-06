@@ -53,7 +53,16 @@ class FeedbackPoller:
                 return
             if parsed:
                 cluster_id, action = parsed
-                store.add_feedback(self.conn, cluster_id, action, message_id)
+                row = self.conn.execute(
+                    "SELECT need_id FROM clusters WHERE id=?", (cluster_id,)
+                ).fetchone()
+                store.add_feedback(
+                    self.conn,
+                    cluster_id,
+                    action,
+                    message_id,
+                    need_id=row["need_id"] if row else None,
+                )
             store.set_kv(self.conn, OFFSET_KEY, str(update_id + 1))
 
         if isinstance(callback_id, str):
