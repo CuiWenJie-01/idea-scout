@@ -36,7 +36,9 @@
 - 完整实现 03 文档的 DDL 与 DAO(函数式,传 `sqlite3.Connection`);
 - `init_db` 幂等(IF NOT EXISTS + `meta.schema_version`);
 - 去重:`INSERT OR IGNORE`;`digest_sent` 幂等;
-- 单测覆盖:初始化、去重、upsert、幂等。
+- **定期清理**:`strip_old_raw_texts`、`cleanup`(含按周期 VACUUM)、`db_size_mb`
+  (规则见 03 文档第 4 节:原文重字段按 `RETENTION_RAW_DAYS` 清空,行与指纹永久保留);
+- 单测覆盖:初始化、去重、upsert、幂等、清理(重字段清空但指纹/行保留)、VACUUM 周期判断。
 
 **验收**:`pytest tests/test_store.py` 全绿。
 
@@ -109,14 +111,15 @@
 **文件**:`src/ideascout/pipeline.py`、`src/ideascout/__main__.py`、`tests/test_pipeline.py`
 
 **要求**:
-- `run_pipeline`:按总纲三流程;CLI `run/plan/bot/health`、`--dry-run`、`--limit`;
+- `run_pipeline`:按总纲三流程;CLI `run/plan/bot/health/cleanup`、`--dry-run`、`--limit`;
 - 采集:按计划逐 query;need_login → 停止该平台后续 query 并记录;429 → 跳过该平台;其余继续;
 - 入库:raw_items → (预筛) → classify → signals → 聚类 → 评分 → opportunities;
 - 推送:Top N 卡片 + 汇总;`--dry-run` 打印到 stdout;digest 幂等;
-- 备份:run 成功后复制 DB(见 03 文档 5);
-- 单测:`test_pipeline.py` 用假 GateCrawler/LLM/Notifier 跑通 dry-run 全链路。
+- **收尾**:run 结束自动执行 `cleanup`(03 文档第 4 节)与 DB 备份(仅保留最近 3 份),
+  `db_size_mb` 写入 run 统计;`cleanup` 子命令可手动执行(打印清理前后体积);
+- 单测:`test_pipeline.py` 用假 GateCrawler/LLM/Notifier 跑通 dry-run 全链路(含 cleanup 调用)。
 
-**验收**:`pytest tests/test_pipeline.py` 全绿;`python -m ideascout run --dry-run --limit 1` 在无真实 key 的环境下报错清晰(或可用假数据模式,自定)。
+**验收**:`pytest tests/test_pipeline.py` 全绿;`python -m ideascout run --dry-run --limit 1` 在无真实 key 的环境下报错清晰(或可用假数据模式,自定);`python -m ideascout cleanup` 可独立运行。
 
 ## T8 · 部署与文档
 
