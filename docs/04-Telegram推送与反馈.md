@@ -111,3 +111,22 @@ def build_keyboard(cluster_id: int) -> dict: ...
 - 单测:卡片渲染 HTML 正确性(含特殊字符转义)、keyboard 结构、callback_data 解析;
 - 集成(木块):用 `httpx.MockTransport` 模拟 Bot API,验证发送/编辑/轮询流程;
 - 手工验收:真实 bot 收到日报,点击按钮后 `feedback` 表新增记录、消息按钮消失。
+
+## 7. 常见问题(配置期)
+
+### 7.1 `getUpdates` 返回 `{"ok":true,"result":[]}`
+
+含义:bot 没有收到任何新消息。逐一排查:
+
+1. **私聊场景**:是否真正打开过与 bot 的对话并点了 Start(或发过消息)?bot 不能主动给"没开始过对话"的用户发消息;
+2. **频道场景**:① bot 是否已加入频道并设为管理员(管理员列表里能看到它);② 测试消息是否在**添加 bot 之后**发的(bot 看不到加入前的历史);③ 消息是否为普通文本(服务消息不产生更新);
+3. 是否设置过 webhook:`GET /getWebhookInfo`,有 url 则 `deleteWebhook` 清除(本项目用长轮询);
+4. 之前是否调用过带 offset 的 `getUpdates`(确认过的更新不会再出现)。
+
+> **推荐路径**:先私聊拿 chat_id(最稳),频道仅作为归档增强;chat_id 在 `.env` 里可随时替换。
+
+### 7.2 其他
+
+- 409 Conflict → 说明有 webhook 在用,`deleteWebhook` 后再长轮询;
+- 401 → token 错误(检查是否复制完整);
+- 发送到频道失败 → bot 缺少"Post Messages"权限。
