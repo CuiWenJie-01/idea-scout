@@ -21,7 +21,7 @@ from .analyze.cluster import (
     rebuild_needs,
 )
 from .analyze.score import configured_weights, score_input_hash, score_need
-from .config import PROJECT_ROOT, Settings
+from .config import DAILY_RUN_TIME, PROJECT_ROOT, Settings
 from .digest.dedupe import classify_publish
 from .digest.select import select_digest
 from .evidence import PostEvidenceIndex, distinct_core_signals
@@ -573,8 +573,16 @@ def _daily_cards(
     run_id = stats.get("run_id") if stats is not None else None
     published_cards = store.published_cards(conn, exclude_run_id=run_id)
     published_updates = store.published_updates(conn, exclude_run_id=run_id)
-    published_evidence = store.published_evidence_ids(conn)
-    published_posts = store.published_post_index(conn)
+    queued_evidence = set()
+    for digest in store.pending_scheduled_digests(conn):
+        for card in digest["payload"]["cards"]:
+            published_cards.append({**card, "card_id": card["id"]})
+            queued_evidence.update(card.get("core_signal_ids") or [])
+        for item in digest["payload"]["progress"]:
+            published_updates.append({**item, "signal_ids": item["evidence_ids"]})
+            queued_evidence.update(item["evidence_ids"])
+    published_evidence = store.published_evidence_ids(conn) | queued_evidence
+    published_posts = store.published_post_index(conn, queued_evidence)
     candidates = []
     history_duplicates = 0
     for card in store.digest_cards(conn, _local_start(today), -1):
@@ -644,6 +652,8 @@ def _deliver(
     stats: dict,
     cards: list[dict],
     progress: list[dict] | None = None,
+    *,
+    scheduled: bool = False,
 ) -> None:
     progress = progress or []
     run_id = stats["run_id"]
@@ -661,12 +671,43 @@ def _deliver(
     )
     if progress:
         messages.append(("progress", render_progress(progress), None, "progress"))
-    if notifier is None:
+    payload = {"messages": messages, "cards": cards, "progress": progress}
+    if scheduled:
+        payload["cards"] = [
+            {
+                "id": card["id"],
+                "kind": card.get("kind"),
+                "need_id": card.get("need_id"),
+                "title": card["title"],
+                "need_statement": card.get("need_statement"),
+                "total_score": card["total_score"],
+                "core_signal_ids": [signal["id"] for signal in card["core_signals"]],
+                "parent_card_id": (card.get("best_old_card") or {}).get("card_id"),
+            }
+            for card in cards
+        ]
+        store.enqueue_scheduled_digest(conn, stats["date"], run_id, payload)
+    elif notifier is None:
         print("\n\n".join(text for _, text, _, _ in messages))
-        return
+    else:
+        _send_digest(conn, notifier, stats, payload)
+
+
+def _send_digest(
+    conn: sqlite3.Connection,
+    notifier: TelegramNotifier,
+    stats: dict,
+    payload: dict,
+    *,
+    scheduled: bool = False,
+) -> bool:
+    run_id = stats["run_id"]
+    messages = payload["messages"]
+    cards = payload["cards"]
+    progress = payload["progress"]
     key = f"digest_progress:{run_id}"
     delivered = json.loads(store.get_kv(conn, key, "{}"))
-    update_ids: list[int] = []
+    cards_by_id = {str(card["id"]): card for card in cards}
     for message_key, text, keyboard, kind in messages:
         message_key = str(message_key)
         if message_key in delivered:
@@ -675,59 +716,69 @@ def _deliver(
             delivered[message_key] = notifier.send_html(text, keyboard)
         except TelegramError as exc:
             _issue(stats, "telegram", f"日报消息 {message_key}: {exc}")
+            if scheduled:
+                break
         else:
             conn.execute("BEGIN")
             with conn:
                 store.set_kv(conn, key, json.dumps(delivered))
                 if kind == "card":
-                    card = next(
-                        (item for item in cards if str(item["id"]) == message_key),
-                        None,
+                    card = cards_by_id[message_key]
+                    core_signals = card.get("core_signals")
+                    parent_card_id = (card.get("best_old_card") or {}).get("card_id")
+                    if scheduled:
+                        core_signals = store.signal_post_evidence(conn, card["core_signal_ids"])
+                        parent_card_id = card["parent_card_id"]
+                    store.record_published_card(
+                        conn,
+                        run_id,
+                        card["id"],
+                        kind=card.get("kind") or "new",
+                        core_signals=core_signals,
+                        parent_card_id=parent_card_id,
                     )
-                    if card is not None:
-                        store.record_published_card(
-                            conn,
-                            run_id,
-                            card["id"],
-                            kind=card.get("kind") or "new",
-                            core_signals=card.get("core_signals"),
-                            parent_card_id=(
-                                card["best_old_card"].get("card_id")
-                                if card.get("best_old_card")
-                                else None
-                            ),
-                        )
                 elif kind == "progress":
                     for item in progress:
-                        update_ids.append(
-                            store.record_published_update(
-                                conn,
-                                run_id,
-                                item.get("need_id"),
-                                item.get("kind") or "progress",
-                                item.get("title") or "",
-                                item.get("summary") or "",
-                                item.get("evidence_ids") or [],
-                                item.get("new_evidence_ids") or [],
-                                item.get("score"),
-                            )
+                        store.record_published_update(
+                            conn,
+                            run_id,
+                            item.get("need_id"),
+                            item.get("kind") or "progress",
+                            item.get("title") or "",
+                            item.get("summary") or "",
+                            item.get("evidence_ids") or [],
+                            item.get("new_evidence_ids") or [],
+                            item.get("score"),
                         )
     stats["messages_sent"] = len(delivered)
-    if len(delivered) == len(messages):
-        conn.execute("BEGIN")
-        with conn:
-            store.record_digest(
-                conn,
-                run_id,
-                [delivered[str(key_)] for key_, _, _, _ in messages],
-                [
-                    card["id"]
-                    for card in cards
-                    if str(card["id"]) in delivered
-                ],
-                update_ids,
+    if len(delivered) != len(messages):
+        return False
+    conn.execute("BEGIN")
+    with conn:
+        update_ids = [
+            row[0]
+            for row in conn.execute(
+                "SELECT id FROM published_updates WHERE run_id = ? ORDER BY id", (run_id,)
             )
-            conn.execute("DELETE FROM kv WHERE key = ?", (key,))
+        ]
+        store.record_digest(
+            conn,
+            run_id,
+            [delivered[str(key_)] for key_, _, _, _ in messages],
+            [card["id"] for card in cards],
+            update_ids,
+        )
+        conn.execute("DELETE FROM kv WHERE key = ?", (key,))
+        if scheduled:
+            conn.execute(
+                "UPDATE scheduled_digests SET payload_json = NULL WHERE run_id = ?",
+                (run_id,),
+            )
+            conn.execute(
+                "UPDATE runs SET stats_json = json_set(stats_json, '$.messages_sent', ?) WHERE id = ?",
+                (len(delivered), run_id),
+            )
+    return True
 
 
 def _ensure_gate_health(crawler: GateCrawlerClient) -> dict:
@@ -740,8 +791,77 @@ def _ensure_gate_health(crawler: GateCrawlerClient) -> dict:
         raise GateCrawlerError(f"{exc}，请先启动 GateCrawler 服务") from exc
 
 
+def _telegram_notifier(settings: Settings) -> TelegramNotifier:
+    if not settings.telegram_chat_id.strip():
+        raise TelegramError("请配置 TELEGRAM_CHAT_ID")
+    return TelegramNotifier(
+        settings.telegram_bot_token,
+        settings.telegram_chat_id,
+        proxy=settings.telegram_proxy,
+    )
+
+
+def _send_pending_digests(conn: sqlite3.Connection, settings: Settings) -> bool:
+    pending = store.pending_scheduled_digests(conn)
+    if not pending:
+        return True
+    with closing(_telegram_notifier(settings)) as notifier:
+        for digest in pending:
+            stats = {"run_id": digest["run_id"], "errors": []}
+            if not _send_digest(
+                conn, notifier, stats, digest["payload"], scheduled=True
+            ):
+                return False
+            LOG.info("%s 日报推送完成，共 %s 条消息", digest["day"], stats["messages_sent"])
+    return True
+
+
+def _scheduled_crawler_ready(settings: Settings) -> bool:
+    with closing(GateCrawlerClient(settings.gatecrawler_base_url, timeout=6)) as crawler:
+        try:
+            auths = crawler.auth_status()["auths"]
+        except (GateCrawlerError, KeyError):
+            LOG.warning("GateCrawler 登录状态暂不可用，下次定时检查时重试")
+            return False
+    if any(
+        auths.get(platform, {}).get("status") == "ok"
+        for platform in settings.platform_list()
+    ):
+        return True
+    LOG.warning("采集未就绪，请检查 GateCrawler 真实模式、Chrome 和平台登录态")
+    return False
+
+
+def run_scheduled(settings: Settings, *, now: datetime | None = None) -> bool:
+    path = database_path(settings)
+    if path == ":memory:":
+        raise RunConfigError("定时任务需要持久化 SQLite 数据库")
+    with database_run_lock(path), closing(store.init_db(path)) as conn:
+        changes = conn.total_changes
+        try:
+            backlog_sent = _send_pending_digests(conn, settings)
+            current = now or datetime.now()
+            today = current.date()
+            if current.time() < DAILY_RUN_TIME or store.has_scheduled_digest(
+                conn, today.isoformat()
+            ):
+                return backlog_sent
+            if not _scheduled_crawler_ready(settings):
+                return False
+            stats = _execute_run(conn, path, settings, today, False, None, scheduled=True)
+            if stats["status"] == "failed" or not backlog_sent:
+                return False
+            return _send_pending_digests(conn, settings)
+        finally:
+            if conn.total_changes != changes:
+                try:
+                    store.backup_db(conn, Path(path), date.today().isoformat())
+                except (OSError, sqlite3.Error) as exc:
+                    LOG.warning("日报备份失败：%s", type(exc).__name__)
+
+
 def _finalize(
-    conn: sqlite3.Connection, settings: Settings, path: str, stats: dict
+    conn: sqlite3.Connection, settings: Settings, path: str, stats: dict, *, backup: bool = True
 ) -> None:
     try:
         stats["cleanup"] = cleanup_database(conn, settings)
@@ -764,7 +884,7 @@ def _finalize(
             settings.db_size_warn_mb,
         )
     store.finish_run(conn, stats["run_id"], stats["status"], stats)
-    if path != ":memory:":
+    if backup and path != ":memory:":
         try:
             store.backup_db(conn, Path(path), stats["date"])
         except (OSError, sqlite3.Error) as exc:
@@ -787,13 +907,25 @@ def _run_pipeline(
     *,
     transport: httpx.BaseTransport | None = None,
 ) -> dict:
-    today = date.today()
     path = database_path(settings)
-    with (
-        database_run_lock(path),
-        closing(store.init_db(path)) as conn,
-        ExitStack() as clients,
-    ):
+    with database_run_lock(path), closing(store.init_db(path)) as conn:
+        return _execute_run(
+            conn, path, settings, date.today(), dry_run, limit, transport=transport
+        )
+
+
+def _execute_run(
+    conn: sqlite3.Connection,
+    path: str,
+    settings: Settings,
+    today: date,
+    dry_run: bool,
+    limit: int | None,
+    *,
+    transport: httpx.BaseTransport | None = None,
+    scheduled: bool = False,
+) -> dict:
+    with ExitStack() as clients:
         stats = {
             "run_id": store.start_run(conn),
             "date": today.isoformat(),
@@ -823,14 +955,7 @@ def _run_pipeline(
                 raise RunConfigError(str(exc)) from exc
             plan = daily_plan(conn, settings, today)[:limit]
             if not dry_run:
-                if not settings.telegram_chat_id.strip():
-                    raise TelegramError("请配置 TELEGRAM_CHAT_ID")
-                notifier = TelegramNotifier(
-                    settings.telegram_bot_token,
-                    settings.telegram_chat_id,
-                    proxy=settings.telegram_proxy,
-                )
-                clients.callback(notifier.close)
+                notifier = clients.enter_context(closing(_telegram_notifier(settings)))
             crawler = GateCrawlerClient(
                 settings.gatecrawler_base_url, transport=transport
             )
@@ -858,11 +983,15 @@ def _run_pipeline(
             store.save_run_stats(conn, stats["run_id"], stats)
             _track_usage(conn, llm, today, stats)
             _collect(conn, crawler, notifier, plan, stats)
+            if scheduled and plan and not any(
+                query["status"] == "success" for query in stats["queries"]
+            ):
+                raise GateCrawlerError("本轮所有采集查询均未完成，稍后重试")
             _analyze(conn, llm, settings, today, stats, weights)
             cards, progress = _daily_cards(conn, settings, today, stats=stats)
             stats["cards"] = len(cards)
             stats["progress_items"] = len(progress)
-            _deliver(conn, notifier, stats, cards, progress)
+            _deliver(conn, notifier, stats, cards, progress, scheduled=scheduled)
         except KeyboardInterrupt:
             stats["status"] = "failed"
             _issue(stats, "run", "运行已中断")
@@ -874,11 +1003,12 @@ def _run_pipeline(
             )
             message = str(exc) if expected else type(exc).__name__
             _issue(stats, "run", message)
-            _remind(notifier, stats, f"❌ 本轮运行失败: {escape(message[:200])}")
+            if not scheduled:
+                _remind(notifier, stats, f"❌ 本轮运行失败: {escape(message[:200])}")
         finally:
             if llm is not None:
                 stats["llm_token_breakdown"] = llm.token_breakdown
-            _finalize(conn, settings, path, stats)
+            _finalize(conn, settings, path, stats, backup=not scheduled)
         LOG.info(
             "运行结束 #%s %s，信号 %s，机会卡 %s，LLM %s 次",
             stats["run_id"],
@@ -906,15 +1036,7 @@ def check_health(settings: Settings) -> dict:
             return client.health()
 
     def telegram() -> dict:
-        if not settings.telegram_chat_id.strip():
-            raise TelegramError("请配置 TELEGRAM_CHAT_ID")
-        with closing(
-            TelegramNotifier(
-                settings.telegram_bot_token,
-                settings.telegram_chat_id,
-                proxy=settings.telegram_proxy,
-            )
-        ) as client:
+        with closing(_telegram_notifier(settings)) as client:
             return client.health()
 
     checks = {}

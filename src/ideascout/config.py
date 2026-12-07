@@ -1,3 +1,4 @@
+from datetime import time
 from pathlib import Path
 
 from pydantic import Field
@@ -5,6 +6,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_LLM_CALLS_PER_DAY = 500
+DAILY_RUN_TIME = time(9)
 
 
 class Settings(BaseSettings):

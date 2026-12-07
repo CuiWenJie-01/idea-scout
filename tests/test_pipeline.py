@@ -1,7 +1,7 @@
 import json
 from collections import Counter
 from contextlib import closing
-from datetime import date
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -135,7 +135,7 @@ def test_full_plan_combines_signals_across_platforms(settings, capsys):
     assert len(stats["queries"]) == 10
     assert stats["items_new"] == 10 and stats["items_dup"] == 40
     assert stats["signals"] == 6 and stats["cards"] == 1
-    assert "核心证据:4 条 · dy 3 · xhs 1" in capsys.readouterr().out
+    assert "核心证据 4 条 · dy 3 · xhs 1" in capsys.readouterr().out
 
 
 def test_failed_zhihu_job_does_not_report_empty_success_or_stop_other_platforms(settings):
@@ -203,7 +203,7 @@ def test_four_platforms_send_expected_queries_and_isolate_weibo_login(settings, 
     )
     assert all(body["params"]["max_comments"] == 10 for body in sent)
     assert stats["signals"] == 9 and stats["cards"] == 1
-    assert "核心证据:5 条 · dy 3 · tieba 1 · zhihu 1" in capsys.readouterr().out
+    assert "核心证据 5 条 · dy 3 · tieba 1 · zhihu 1" in capsys.readouterr().out
 
 
 def test_run_rejects_unsupported_platform_before_network_access(settings):
@@ -382,6 +382,78 @@ def test_digest_retries_only_unsent_messages():
             conn.execute("SELECT message_ids_json FROM digests").fetchone()[0]
             == "[101, 102]"
         )
+
+
+def test_scheduled_catches_up_and_resumes_only_unsent_messages(settings, monkeypatch):
+    today = date.today()
+    settings = settings.model_copy(update={"daily_query_budget": 2})
+    ready = Mock(side_effect=[False, True])
+    monkeypatch.setattr(pipeline, "_scheduled_crawler_ready", ready)
+    notifier = Mock()
+    notifier.send_html.side_effect = [101, TelegramError("offline"), 102]
+    monkeypatch.setattr(pipeline, "_telegram_notifier", lambda _: notifier)
+    execute = pipeline._execute_run
+    transport = httpx.MockTransport(_handle)
+    execute_run = Mock(
+        side_effect=lambda *args, **kwargs: execute(*args, **kwargs, transport=transport)
+    )
+    monkeypatch.setattr(pipeline, "_execute_run", execute_run)
+
+    assert pipeline.run_scheduled(settings, now=datetime.combine(today, time(8)))
+    assert not pipeline.run_scheduled(settings, now=datetime.combine(today, time(11)))
+    execute_run.assert_not_called()
+    assert not pipeline.run_scheduled(settings, now=datetime.combine(today, time(11, 5)))
+    with closing(store.init_db(settings.db_path)) as conn:
+        [pending] = store.pending_scheduled_digests(conn)
+        assert not store.digest_sent(conn, pending["run_id"])
+        assert store.get_kv(conn, f"digest_progress:{pending['run_id']}") == '{"None": 101}'
+
+    assert pipeline.run_scheduled(settings, now=datetime.combine(today, time(11, 10)))
+    assert pipeline.run_scheduled(settings, now=datetime.combine(today, time(11, 15)))
+    assert ready.call_count == 2
+    execute_run.assert_called_once()
+    assert notifier.send_html.call_count == 3
+    assert notifier.send_html.call_args_list[1] == notifier.send_html.call_args_list[2]
+    with closing(store.init_db(settings.db_path)) as conn:
+        assert not store.pending_scheduled_digests(conn)
+        assert store.has_scheduled_digest(conn, today.isoformat())
+        assert store.digest_sent(conn, pending["run_id"])
+        assert conn.execute("SELECT COUNT(*) FROM runs").fetchone()[0] == 1
+    backup = Path(settings.db_path).parent / "backup" / f"ideascout-{today:%Y%m%d}.db"
+    with closing(store.init_db(str(backup))) as conn:
+        assert store.digest_sent(conn, pending["run_id"])
+
+
+def test_scheduled_retries_backlog_before_daily_time(settings, monkeypatch):
+    yesterday = date.today() - timedelta(days=1)
+    with closing(store.init_db(settings.db_path)) as conn:
+        run_id = store.start_run(conn)
+        pipeline._deliver(
+            conn, None, {"run_id": run_id, "date": yesterday.isoformat()}, [], scheduled=True
+        )
+    notifier = Mock()
+    notifier.send_html.return_value = 101
+    monkeypatch.setattr(pipeline, "_telegram_notifier", lambda _: notifier)
+    ready = Mock()
+    monkeypatch.setattr(pipeline, "_scheduled_crawler_ready", ready)
+
+    assert pipeline.run_scheduled(settings, now=datetime.combine(date.today(), time(7)))
+    notifier.send_html.assert_called_once()
+    ready.assert_not_called()
+    with closing(store.init_db(settings.db_path)) as conn:
+        assert store.digest_sent(conn, run_id)
+        assert not store.has_scheduled_digest(conn, date.today().isoformat())
+
+
+def test_scheduled_gateway_requires_at_least_one_enabled_platform_ready(settings, monkeypatch):
+    client = Mock()
+    client.auth_status.side_effect = [
+        {"auths": {"dy": {"status": "unknown"}, "xhs": {"status": "need_login"}}},
+        {"auths": {"dy": {"status": "ok"}, "xhs": {"status": "need_login"}}},
+    ]
+    monkeypatch.setattr(pipeline, "GateCrawlerClient", lambda *args, **kwargs: client)
+    assert not pipeline._scheduled_crawler_ready(settings)
+    assert pipeline._scheduled_crawler_ready(settings)
 
 
 def test_health_reports_services_independently(settings, monkeypatch):

@@ -77,16 +77,14 @@ Telegram 日报不再按“卡片 ID/标题”判重，而是按“同一需求 
 
 ### macOS 定时运行
 
-两个示例分别用于每天 09:00 的日报和常驻反馈 bot。配置并完成联调后，将模板复制到 `~/Library/LaunchAgents`，校对工作目录和 `uv` 路径，再加载。 [部署步骤](docs/05-调度与部署.md#4-定时launchd每天-0900)
+登录 macOS 后，`launchd` 自动启动爬虫 Chrome、GateCrawler 和反馈 Bot。日报默认每天本机时间 09:00 生成。睡眠或关机错过时，当天唤醒或登录后会自动补跑。Telegram 暂时不可用时，日报会保存在 SQLite，恢复后从未确认的消息继续发。
 
 ```bash
-mkdir -p logs ~/Library/LaunchAgents
-cp scripts/com.ideascout.daily.plist.example ~/Library/LaunchAgents/com.ideascout.daily.plist
-cp scripts/com.ideascout.bot.plist.example ~/Library/LaunchAgents/com.ideascout.bot.plist
-plutil -lint ~/Library/LaunchAgents/com.ideascout.daily.plist ~/Library/LaunchAgents/com.ideascout.bot.plist
-launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.ideascout.daily.plist
-launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.ideascout.bot.plist
+uv run --locked python scripts/install-launchd.py --check  # 检查四份配置
+uv run --locked python scripts/install-launchd.py          # 安装并启用
 ```
+
+安装前先在独立 Chrome 配置中登录要采集的平台，并配置好项目的 `.env`。当天 09:00 以后安装可能触发当天的正式日报。 [部署步骤](docs/05-调度与部署.md#4-安装本地自动化)
 
 ## 仓库结构
 

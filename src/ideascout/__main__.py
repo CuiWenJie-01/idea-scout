@@ -22,6 +22,7 @@ from .pipeline import (
     digest_preview,
     rebuild_needs_command,
     run_pipeline,
+    run_scheduled,
     score_existing,
 )
 from .telegram.notifier import TelegramError
@@ -37,6 +38,7 @@ def main() -> int:
     run.add_argument("--dry-run", action="store_true", help="在控制台打印日报")
     run.add_argument("--limit", type=int, metavar="N", help="仅执行前 N 项查询")
     run.add_argument("--fixture", action="store_true", help="使用离线合成数据试跑")
+    commands.add_parser("scheduled", help="补跑当天日报并重试待推送消息（launchd 入口）")
     commands.add_parser("plan", help="展示当日查询计划")
     commands.add_parser("bot", help="接收 Telegram 按钮反馈")
     commands.add_parser("health", help="检查三个服务的连通性")
@@ -62,6 +64,8 @@ def main() -> int:
             else:
                 stats = run_pipeline(settings, dry_run=args.dry_run, limit=args.limit)
             return int(stats["status"] == "failed")
+        if args.command == "scheduled":
+            return int(not run_scheduled(settings))
         if args.command == "score-existing":
             stats = score_existing(settings)
             print(json.dumps(stats, ensure_ascii=False, indent=2))

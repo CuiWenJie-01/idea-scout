@@ -172,6 +172,12 @@ CREATE TABLE IF NOT EXISTS runs (
   stats_json  TEXT NOT NULL DEFAULT '{}'
 );
 
+CREATE TABLE IF NOT EXISTS scheduled_digests (
+  day          TEXT PRIMARY KEY,
+  run_id       INTEGER NOT NULL UNIQUE REFERENCES runs(id) ON DELETE CASCADE,
+  payload_json TEXT  -- Empty after Telegram confirms all messages.
+);
+
 -- 键值(Telegram offset 等)
 CREATE TABLE IF NOT EXISTS kv (
   key   TEXT PRIMARY KEY,
@@ -568,6 +574,28 @@ def finish_run(conn: sqlite3.Connection, run_id: int, status: str, stats: dict) 
         "UPDATE runs SET finished_at = ?, status = ?, stats_json = ? WHERE id = ?",
         (utc_now(), status, _json(stats), run_id),
     )
+
+
+def enqueue_scheduled_digest(
+    conn: sqlite3.Connection, day: str, run_id: int, payload: dict
+) -> None:
+    conn.execute(
+        "INSERT INTO scheduled_digests VALUES (?, ?, ?)",
+        (day, run_id, _json(payload)),
+    )
+
+
+def pending_scheduled_digests(conn: sqlite3.Connection) -> list[dict]:
+    return _rows(
+        conn,
+        "SELECT * FROM scheduled_digests WHERE payload_json IS NOT NULL ORDER BY day",
+    )
+
+
+def has_scheduled_digest(conn: sqlite3.Connection, day: str) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM scheduled_digests WHERE day = ?", (day,)
+    ).fetchone() is not None
 
 
 def record_digest(
@@ -1333,7 +1361,9 @@ def cleanup(
                 (now - timedelta(days=retention_raw_days)).isoformat(),
             ),
             "runs_deleted": conn.execute(
-                "DELETE FROM runs WHERE started_at < ?",
+                """DELETE FROM runs WHERE started_at < ? AND id NOT IN (
+                       SELECT run_id FROM scheduled_digests WHERE payload_json IS NOT NULL
+                   )""",
                 (runs_before,),
             ).rowcount,
             "digests_deleted": conn.execute(
@@ -1341,7 +1371,10 @@ def cleanup(
                 (runs_before,),
             ).rowcount,
             "opportunities_deleted": conn.execute(
-                "DELETE FROM opportunities WHERE created_at < ?",
+                """DELETE FROM opportunities WHERE created_at < ? AND id NOT IN (
+                       SELECT json_extract(card.value, '$.id')
+                       FROM scheduled_digests, json_each(payload_json, '$.cards') AS card
+                   )""",
                 ((now - timedelta(days=retention_opp_days)).isoformat(),),
             ).rowcount,
             "vacuumed": False,
@@ -1705,17 +1738,34 @@ def published_post_fingerprints(conn: sqlite3.Connection) -> set[str]:
     }
 
 
-def published_post_index(conn: sqlite3.Connection) -> PostEvidenceIndex:
+def published_post_index(
+    conn: sqlite3.Connection, additional_signal_ids: set[int] | None = None
+) -> PostEvidenceIndex:
     return PostEvidenceIndex(
         _rows(
             conn,
             f"""
             SELECT {POST_EVIDENCE_COLUMNS}
-            FROM published_evidence AS e JOIN signals AS s ON s.id=e.signal_id
+            FROM (
+                SELECT signal_id FROM published_evidence
+                UNION SELECT value FROM json_each(?)
+            ) AS e JOIN signals AS s ON s.id=e.signal_id
             JOIN raw_items AS r ON r.id=s.raw_item_id
             WHERE r.item_type='post'
             """,
+            (_json(sorted(additional_signal_ids or ())),),
         )
+    )
+
+
+def signal_post_evidence(conn: sqlite3.Connection, signal_ids: list[int]) -> list[dict]:
+    return _rows(
+        conn,
+        f"""SELECT s.id, {POST_EVIDENCE_COLUMNS}
+            FROM json_each(?) AS ids JOIN signals AS s ON s.id=ids.value
+            JOIN raw_items AS r ON r.id=s.raw_item_id
+            ORDER BY ids.key""",
+        (_json(signal_ids),),
     )
 
 

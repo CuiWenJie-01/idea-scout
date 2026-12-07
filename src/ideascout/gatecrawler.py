@@ -87,6 +87,9 @@ class GateCrawlerClient:
     def health(self) -> dict:
         return self._object(self._request("GET", "/healthz"))
 
+    def auth_status(self) -> dict:
+        return self._object(self._request("GET", "/api/v1/auth/status"))
+
     def platforms(self) -> dict:
         return self._object(self._request("GET", "/api/v1/platforms"))
 
