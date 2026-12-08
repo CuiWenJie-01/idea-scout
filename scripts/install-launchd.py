@@ -6,11 +6,12 @@ import plistlib
 import shutil
 import subprocess
 import sys
+from datetime import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlsplit
 
-from ideascout.config import DAILY_RUN_TIME, PROJECT_ROOT, Settings
+from ideascout.config import PROJECT_ROOT, Settings
 
 LAUNCHCTL = "/bin/launchctl"
 LOGS = PROJECT_ROOT / "logs"
@@ -28,7 +29,9 @@ def agent(name: str, command: list[str], directory: Path = PROJECT_ROOT, **keys)
     }
 
 
-def jobs(uv: str, gateway: Path, profile: Path, port: int) -> list[dict]:
+def jobs(
+    uv: str, gateway: Path, profile: Path, port: int, daily_run_time: time
+) -> list[dict]:
     dependency = ["/bin/sh", str(PROJECT_ROOT / "scripts/start-local-dependency.sh")]
     idea_scout = [uv, "run", "--locked", "python", "-m", "ideascout"]
     return [
@@ -48,7 +51,10 @@ def jobs(uv: str, gateway: Path, profile: Path, port: int) -> list[dict]:
         agent(
             "daily",
             [*idea_scout, "scheduled"],
-            StartCalendarInterval={"Hour": DAILY_RUN_TIME.hour, "Minute": DAILY_RUN_TIME.minute},
+            StartCalendarInterval={
+                "Hour": daily_run_time.hour,
+                "Minute": daily_run_time.minute,
+            },
             StartInterval=300,
         ),
     ]
@@ -106,7 +112,8 @@ def main() -> None:
     url = urlsplit(settings.gatecrawler_base_url)
     if url.scheme != "http" or url.hostname not in {"127.0.0.1", "localhost"} or url.path not in {"", "/"}:
         parser.error("请将 GATECRAWLER_BASE_URL 设置为本机 HTTP 网关地址")
-    install(jobs(uv, gateway, profile, url.port or 80), check=args.check)
+    agents = jobs(uv, gateway, profile, url.port or 80, settings.daily_run_time)
+    install(agents, check=args.check)
 
 
 if __name__ == "__main__":

@@ -77,14 +77,14 @@ Telegram 日报不再按“卡片 ID/标题”判重，而是按“同一需求 
 
 ### macOS 定时运行
 
-登录 macOS 后，`launchd` 自动启动爬虫 Chrome、GateCrawler 和反馈 Bot。日报默认每天本机时间 09:00 生成。睡眠或关机错过时，当天唤醒或登录后会自动补跑。Telegram 暂时不可用时，日报会保存在 SQLite，恢复后从未确认的消息继续发。
+登录 macOS 后，`launchd` 自动启动爬虫 Chrome、GateCrawler 和反馈 Bot。日报默认每天按本机时间 09:00 开始。安装后可随时在 `.env` 修改 `DAILY_RUN_TIME`（例如 `08:30`），每 5 分钟的定时检查会读取新值。睡眠或关机错过时，当天唤醒或登录后会自动补跑。Telegram 暂时不可用时，日报会保存在 SQLite，恢复后从未确认的消息继续发。
 
 ```bash
 uv run --locked python scripts/install-launchd.py --check  # 检查四份配置
 uv run --locked python scripts/install-launchd.py          # 安装并启用
 ```
 
-安装前先在独立 Chrome 配置中登录要采集的平台，并配置好项目的 `.env`。当天 09:00 以后安装可能触发当天的正式日报。 [部署步骤](docs/05-调度与部署.md#4-安装本地自动化)
+安装前先在独立 Chrome 配置中登录要采集的平台，并配置好项目的 `.env`。当天超过配置的开始时间后安装，可能触发当天的正式日报。 [部署步骤](docs/05-调度与部署.md#4-安装本地自动化)
 
 ## 仓库结构
 

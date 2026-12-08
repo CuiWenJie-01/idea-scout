@@ -21,7 +21,7 @@ from .analyze.cluster import (
     rebuild_needs,
 )
 from .analyze.score import configured_weights, score_input_hash, score_need
-from .config import DAILY_RUN_TIME, PROJECT_ROOT, Settings
+from .config import PROJECT_ROOT, Settings
 from .digest.dedupe import classify_publish
 from .digest.select import select_digest
 from .evidence import PostEvidenceIndex, distinct_core_signals
@@ -842,7 +842,7 @@ def run_scheduled(settings: Settings, *, now: datetime | None = None) -> bool:
             backlog_sent = _send_pending_digests(conn, settings)
             current = now or datetime.now()
             today = current.date()
-            if current.time() < DAILY_RUN_TIME or store.has_scheduled_digest(
+            if current.time() < settings.daily_run_time or store.has_scheduled_digest(
                 conn, today.isoformat()
             ):
                 return backlog_sent

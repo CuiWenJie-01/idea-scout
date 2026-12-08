@@ -1,12 +1,11 @@
 from datetime import time
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_LLM_CALLS_PER_DAY = 500
-DAILY_RUN_TIME = time(9)
 
 
 class Settings(BaseSettings):
@@ -24,6 +23,7 @@ class Settings(BaseSettings):
     telegram_proxy: str = ""
     db_path: str = "data/ideascout.db"
     log_level: str = "INFO"
+    daily_run_time: time = time(9)
     daily_query_budget: int = Field(default=16, ge=0)
     platforms: str = "dy,wb,zhihu,tieba"
     analyze_comments: bool = True
@@ -46,6 +46,13 @@ class Settings(BaseSettings):
     retention_opportunities_days: int = Field(default=365, ge=1)
     vacuum_interval_days: int = Field(default=7, ge=0)
     db_size_warn_mb: int = Field(default=300, ge=0)
+
+    @field_validator("daily_run_time")
+    @classmethod
+    def validate_daily_run_time(cls, value: time) -> time:
+        if value.tzinfo is not None or value.second or value.microsecond:
+            raise ValueError("DAILY_RUN_TIME 请使用本机时间 HH:MM")
+        return value
 
     @property
     def llm_daily_limit(self) -> int | None:

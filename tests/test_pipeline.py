@@ -424,6 +424,28 @@ def test_scheduled_catches_up_and_resumes_only_unsent_messages(settings, monkeyp
         assert store.digest_sent(conn, pending["run_id"])
 
 
+def test_scheduled_reads_start_time_from_dotenv(settings, tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    monkeypatch.delenv("DAILY_RUN_TIME", raising=False)
+    ready = Mock(return_value=True)
+    execute_run = Mock(return_value={"status": "success"})
+    monkeypatch.setattr(pipeline, "_scheduled_crawler_ready", ready)
+    monkeypatch.setattr(pipeline, "_execute_run", execute_run)
+    now = datetime.combine(date.today(), time(8, 30))
+
+    env_file.write_text("DAILY_RUN_TIME=08:45\n")
+    configured = Settings(_env_file=env_file, db_path=settings.db_path)
+    assert pipeline.run_scheduled(configured, now=now)
+    ready.assert_not_called()
+    execute_run.assert_not_called()
+
+    env_file.write_text("DAILY_RUN_TIME=08:30\n")
+    configured = Settings(_env_file=env_file, db_path=settings.db_path)
+    assert pipeline.run_scheduled(configured, now=now)
+    ready.assert_called_once()
+    execute_run.assert_called_once()
+
+
 def test_scheduled_retries_backlog_before_daily_time(settings, monkeypatch):
     yesterday = date.today() - timedelta(days=1)
     with closing(store.init_db(settings.db_path)) as conn:
